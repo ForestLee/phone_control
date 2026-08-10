@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
+<title>Map</title>
+<link rel="stylesheet" href="/leaflet/leaflet.css"/>
+<script src="/leaflet/leaflet.js"></script>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; }
+  #map { position: absolute; top: 0; bottom: 0; left: 0; right: 0; }
+  #info {
+    position: absolute; bottom: 6px; left: 6px; z-index: 1000;
+    background: rgba(255,255,255,0.85); padding: 4px 8px;
+    font: 12px/1.4 monospace; border-radius: 4px;
+  }
+  #modeBar {
+    position: absolute; top: 6px; right: 6px; z-index: 1000;
+    display: flex; gap: 4px;
+  }
+  #modeBar button {
+    padding: 4px 10px; font: 12px sans-serif; border: 1px solid #ccc;
+    border-radius: 4px; background: #fff; cursor: pointer;
+  }
+  #modeBar button.active { background: #0066CC; color: #fff; }
+  #replayPanel {
+    position: absolute; bottom: 30px; left: 6px; right: 6px; z-index: 1000;
+    background: rgba(255,255,255,0.92); border-radius: 6px; padding: 6px 8px;
+    font: 12px/1.4 sans-serif; display: none;
+  }
+  #replayPanel .row1 { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  #replayPanel .row2 { margin-top: 4px; font: 11px/1.3 monospace; color: #555; }
+  #replayPanel button {
+    padding: 4px 10px; font: 12px sans-serif; border: 1px solid #ccc;
+    border-radius: 4px; background: #f5f5f5; cursor: pointer;
+  }
+  #replayPanel button:disabled { opacity: 0.4; cursor: default; }
+  #replayPanel select { padding: 3px; font: 12px sans-serif; border: 1px solid #ccc; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="info">waiting for location...</div>
+<div id="modeBar">
+  <button id="btnLive" class="active" onclick="switchMode('live')">Live</button>
+  <button id="btnReplay" onclick="switchMode('replay')">Replay</button>
+</div>
+<div id="replayPanel">
+  <div class="row1">
+    <button id="btnLoad" onclick="loadTrack()">Load</button>
+    <button id="btnPlay" onclick="startPlay()" disabled>Play</button>
+    <button id="btnPause" onclick="pausePlay()" disabled>Pause</button>
+    <button id="btnStop" onclick="stopPlay()" disabled>Stop</button>
+    <label>Speed:</label>
+    <select id="speedSel" onchange="onSpeedChange()">
+      <option value="0.5">0.5x</option>
+      <option value="1">1x</option>
+      <option value="2" selected>2x</option>
+      <option value="4">4x</option>
+      <option value="8">8x</option>
+      <option value="16">16x</option>
+      <option value="32">32x</option>
+      <option value="64">64x</option>
+    </select>
+    <label><input type="checkbox" id="dedupChk" checked onchange="reloadIfLoaded()"> Dedup</label>
+    <button id="btnFit" onclick="fitAll()">Fit</button>
+  </div>
+  <div class="row2" id="replayStatus">idle — click Load to fetch track</div>
+</div>
+<script>
+  L.Icon.Default.mergeOptions({ imagePath: '/leaflet/images/' });
+
+  // ---- WGS-84 → GCJ-02 ----
+  var GCJ_A = 6378245.0, GCJ_EE = 0.00669342162296594323;
+  function outOfChina(lng, lat) { return lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271; }
+  function transformLat(x, y) {
+    var r = -100 + 2*x + 3*y + 0.2*y*y + 0.1*x*y + 0.2*Math.sqrt(Math.abs(x));
+    r += (20*Math.sin(6*x*Math.PI)+20*Math.sin(2*x*Math.PI))*2/3;
+    r += (20*Math.sin(y*Math.PI)+40*Math.sin(y/3*Math.PI))*2/3;
+    r += (160*Math.sin(y/12*Math.PI)+320*Math.sin(y*Math.PI/30))*2/3;
+    return r;
+  }
+  function transformLng(x, y) {
+    var r = 300 + x + 2*y + 0.1*x*x + 0.1*x*y + 0.1*Math.sqrt(Math.abs(x));
+    r += (20*Math.sin(6*x*Math.PI)+20*Math.sin(2*x*Math.PI))*2/3;
+    r += (20*Math.sin(x*Math.PI)+40*Math.sin(x/3*Math.PI))*2/3;
+    r += (150*Math.sin(x/12*Math.PI)+300*Math.sin(x/30*Math.PI))*2/3;
+    return r;
+  }
+  function wgs84ToGcj02(lng, lat) {
+    if (outOfChina(lng, lat)) return [lat, lng];
+    var dLat = transformLat(lng-105, lat-35), dLng = transformLng(lng-105, lat-35);
+    var radLat = lat/180*Math.PI, magic = 1 - GCJ_EE*Math.sin(radLat)*Math.sin(radLat);
+    var sq = Math.sqrt(magic);
+    dLat = dLat*180 / ((GCJ_A*(1-GCJ_EE))/(magic*sq)*Math.PI);
+    dLng = dLng*180 / (GCJ_A/sq*Math.cos(radLat)*Math.PI);
+    return [lat+dLat, lng+dLng];
+  }
+  function haversine(lat1, lon1, lat2, lon2) {
+    var R = 6371000, dLat = (lat2-lat1)*Math.PI/180, dLon = (lon2-lon1)*Math.PI/180;
+    var a = Math.sin(dLat/2)*Math.sin(dLat/2) + Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.sin(dLon/2)*Math.sin(dLon/2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  }
+
+  // ---- Map setup ----
+  var map = L.map('map', { zoomControl: true }).setView([31.168, 121.453], 12);
+  L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
+    subdomains: ['1','2','3','4'], maxZoom: 18, attribution: '&copy; AutoNavi'
+  }).addTo(map);
+
+  // ---- Live mode layers ----
+  var trackLine = L.polyline([], { color: '#1E88E5', weight: 3, opacity: 0.8 }).addTo(map);
+  var liveMarker = null, liveCircle = null, centered = false;
+  var liveTimer = null;
+
+  // ---- Replay mode layers ----
+  var replayFullLine = null, replayPlayedLine = null, replayMarker = null;
+  var rawPoints = [];
+  var replayPoints = [];
+  var replayState = 'stopped';
+  var replaySpeed = 2.0;
+  var originPosition = 0, originWall = 0, pausePosition = 0;
+  var replayIdx = 0, replayTickCount = 0;
+  var replayTimer = null;
+  var trackLoaded = false;
+
+  function fmt(v) { return (v === undefined || v === null) ? '?' : Number(v).toFixed(6); }
+
+  // ---- Mode switching ----
+  function switchMode(mode) {
+    if (mode === 'live') {
+      stopReplay();
+      document.getElementById('replayPanel').style.display = 'none';
+      document.getElementById('btnLive').classList.add('active');
+      document.getElementById('btnReplay').classList.remove('active');
+      startLive();
+    } else {
+      stopLive();
+      document.getElementById('btnLive').classList.remove('active');
+      document.getElementById('btnReplay').classList.add('active');
+      document.getElementById('replayPanel').style.display = 'block';
+      if (trackLoaded) drawReplayFull();
+    }
+  }
+
+  // ---- Live mode ----
+  function startLive() {
+    if (liveTimer) return;
+    pollLive();
+    liveTimer = setInterval(pollLive, 3000);
+  }
+  function stopLive() {
+    if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+  }
+  function pollLive() {
+    fetch('/api/track').then(function(r){return r.json();}).then(function(pts){
+      if (!pts || !pts.length) return;
+      trackLine.setLatLngs(pts.map(function(p){return wgs84ToGcj02(p.lon, p.lat);}));
+    }).catch(function(){});
+    fetch('/api/latest').then(function(r){return r.json();}).then(function(p){
+      if (!p || p.lat === undefined) return;
+      var ll = wgs84ToGcj02(p.lon, p.lat);
+      if (!liveMarker) { liveMarker = L.marker(ll).addTo(map); } else { liveMarker.setLatLng(ll); }
+      var acc = p.accuracy || 0;
+      if (!liveCircle) { liveCircle = L.circle(ll, {radius:acc, color:'#1E88E5', fillOpacity:0.1, weight:1}).addTo(map); }
+      else { liveCircle.setLatLng(ll); liveCircle.setRadius(acc); }
+      if (!centered) { map.setView(ll, 16); centered = true; }
+      document.getElementById('info').textContent = p.time || '';
+    }).catch(function(){});
+  }
+
+  // ---- Replay: load & process ----
+  function loadTrack() {
+    document.getElementById('replayStatus').textContent = 'loading track...';
+    fetch('/api/track').then(function(r){return r.json();}).then(function(pts){
+      if (!pts || !pts.length) {
+        document.getElementById('replayStatus').textContent = 'no track data';
+        return;
+      }
+      rawPoints = pts;
+      trackLoaded = true;
+      processAndDraw();
+    }).catch(function(e){
+      document.getElementById('replayStatus').textContent = 'load failed: ' + e;
+    });
+  }
+
+  function reloadIfLoaded() {
+    if (trackLoaded && replayState === 'stopped') processAndDraw();
+  }
+
+  function processAndDraw() {
+    var dedup = document.getElementById('dedupChk').checked;
+    var pts = rawPoints.map(function(p){
+      var ll = wgs84ToGcj02(p.lon, p.lat);
+      return { lat: ll[0], lon: ll[1], accuracy: p.accuracy || 0, time: p.time || '' };
+    });
+    if (dedup) pts = dedupPoints(pts, 2.0);
+    replayPoints = pts;
+    drawReplayFull();
+    document.getElementById('btnPlay').disabled = false;
+    document.getElementById('replayStatus').textContent =
+      'loaded ' + pts.length + ' points' + (dedup ? ' (deduped)' : '');
+  }
+
+  function dedupPoints(pts, thresholdM) {
+    if (pts.length < 2) return pts;
+    var out = [pts[0]];
+    for (var i = 1; i < pts.length; i++) {
+      var last = out[out.length - 1];
+      if (haversine(last.lat, last.lon, pts[i].lat, pts[i].lon) >= thresholdM) out.push(pts[i]);
+    }
+    var lastPt = pts[pts.length - 1];
+    var lastOut = out[out.length - 1];
+    if (haversine(lastOut.lat, lastOut.lon, lastPt.lat, lastPt.lon) >= thresholdM) out.push(lastPt);
+    return out;
+  }
+
+  function drawReplayFull() {
+    if (replayFullLine) { map.removeLayer(replayFullLine); }
+    if (replayPlayedLine) { map.removeLayer(replayPlayedLine); }
+    if (replayMarker) { map.removeLayer(replayMarker); replayMarker = null; }
+    var latlngs = replayPoints.map(function(p){return [p.lat, p.lon];});
+    replayFullLine = L.polyline(latlngs, { color: '#ccc', weight: 2, opacity: 0.5 }).addTo(map);
+    replayPlayedLine = L.polyline([], { color: '#ff6600', weight: 4, opacity: 0.9 }).addTo(map);
+    if (latlngs.length > 0) map.fitBounds(replayFullLine.getBounds());
+  }
+
+  // ---- Replay: playback control ----
+  function startPlay() {
+    if (replayState !== 'stopped' || replayPoints.length === 0) return;
+    replayIdx = 0; replayTickCount = 0;
+    originPosition = 0;
+    originWall = Date.now();
+    replayState = 'playing';
+    replayTimer = setInterval(tick, 100);
+    updateButtons();
+  }
+
+  function pausePlay() {
+    if (replayState !== 'playing') return;
+    pausePosition = currentPosition();
+    clearInterval(replayTimer); replayTimer = null;
+    replayState = 'paused';
+    updateButtons();
+  }
+
+  function resumePlay() {
+    if (replayState !== 'paused') return;
+    originPosition = pausePosition;
+    originWall = Date.now();
+    replayState = 'playing';
+    replayTimer = setInterval(tick, 100);
+    updateButtons();
+  }
+
+  function stopPlay() {
+    if (replayState === 'stopped') return;
+    clearInterval(replayTimer); replayTimer = null;
+    replayState = 'stopped'; replayIdx = 0;
+    if (replayPlayedLine) replayPlayedLine.setLatLngs([]);
+    if (replayMarker) { map.removeLayer(replayMarker); replayMarker = null; }
+    document.getElementById('replayStatus').textContent =
+      'stopped — ' + replayPoints.length + ' points loaded';
+    updateButtons();
+  }
+
+  function stopReplay() {
+    if (replayState !== 'stopped') stopPlay();
+  }
+
+  function onSpeedChange() {
+    replaySpeed = parseFloat(document.getElementById('speedSel').value);
+    if (replayState === 'playing') {
+      originPosition = currentPosition();
+      originWall = Date.now();
+    }
+  }
+
+  function currentPosition() {
+    if (replayState === 'paused') return pausePosition;
+    return originPosition + (Date.now() - originWall) * replaySpeed / 1000;
+  }
+
+  function tick() {
+    replayTickCount++;
+    var n = replayPoints.length;
+    if (n === 0) return;
+    var pos = currentPosition();
+    var idx = Math.floor(pos);
+    if (idx >= n - 1) {
+      idx = n - 1;
+      updateReplayView(idx, true);
+      clearInterval(replayTimer); replayTimer = null;
+      replayState = 'stopped';
+      document.getElementById('replayStatus').textContent = 'finished — ' + n + ' points';
+      updateButtons();
+      return;
+    }
+    replayIdx = idx;
+    var full = (replayTickCount % 3 === 0);
+    updateReplayView(idx, full);
+    var p = replayPoints[idx];
+    document.getElementById('replayStatus').textContent =
+      (idx+1) + '/' + n + '  ' + (p.time || '') + '  speed ' + replaySpeed + 'x';
+  }
+
+  function updateReplayView(idx, full) {
+    var p = replayPoints[idx];
+    var ll = [p.lat, p.lon];
+    if (full) {
+      var played = [];
+      for (var i = 0; i <= idx; i++) played.push([replayPoints[i].lat, replayPoints[i].lon]);
+      if (replayPlayedLine) replayPlayedLine.setLatLngs(played);
+    }
+    if (!replayMarker) {
+      replayMarker = L.marker(ll).addTo(map);
+    } else {
+      replayMarker.setLatLng(ll);
+    }
+    if (!centered || full) { map.panTo(ll); }
+  }
+
+  function fitAll() {
+    if (replayFullLine && replayPoints.length > 0) {
+      map.fitBounds(replayFullLine.getBounds());
+    } else if (trackLine.getLatLngs().length > 0) {
+      map.fitBounds(trackLine.getBounds());
+    } else if (liveMarker) {
+      map.setView(liveMarker.getLatLng(), 16);
+    }
+  }
+
+  function updateButtons() {
+    var playing = replayState === 'playing';
+    var paused = replayState === 'paused';
+    var stopped = replayState === 'stopped';
+    document.getElementById('btnPlay').disabled = !stopped || !trackLoaded;
+    document.getElementById('btnPause').disabled = !playing;
+    document.getElementById('btnStop').disabled = stopped;
+    var btnPlay = document.getElementById('btnPlay');
+    btnPlay.textContent = paused ? 'Resume' : 'Play';
+    btnPlay.onclick = paused ? resumePlay : startPlay;
+  }
+
+  // ---- Init ----
+  startLive();
+</script>
+</body>
+</html>

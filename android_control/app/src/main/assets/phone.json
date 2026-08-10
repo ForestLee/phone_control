@@ -1,0 +1,20 @@
+{
+    "phones": [
+        {
+            "user": "meizu20",
+            "phone_name": "MEIZU20Inf"
+        },
+        {
+            "user": "xiaomi12",
+            "phone_name": "Xiaomi12"
+        }
+    ],
+    "map_history_data_file": "meizu20_map.json",
+    "server_ip": "127.0.0.1",
+    "server_control_port": 9994,
+    "location_rest_port": 9996,
+    "location_report_interval": 5000,
+    "disconnect_location": true,
+    "disconnect_location_interval": 5000,
+    "codec": "opus"
+}

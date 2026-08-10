@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">remote_client</string>
+    <string name="wechat_accessibility_description">监听前台 App 切换，在微信进入前台时触发覆盖窗口拦截。仅监听窗口状态变化事件，不读取界面内容。</string>
+    <string name="tailscale_accessibility_description">当控制连接断开超过15分钟时，自动打开 Tailscale app 切换 VPN 开关（关闭→等待2s→打开）以恢复网络连接。需要读取 Tailscale 界面内容来定位开关。</string>
+</resources>

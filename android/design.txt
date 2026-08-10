@@ -1,0 +1,191 @@
+
+   Android 无界面录音端 — 架构文档
+
+   一、模块总览
+   ┌──────────────────┬─────────────────────┬───────────────────────────────────────────────────────────────────────┐
+   │ 模块              │ 文件                │ 职责                                                                   │
+   ├──────────────────┼─────────────────────┼───────────────────────────────────────────────────────────────────────┤
+   │ MainActivity     │ MainActivity.kt     │ 入口 Activity（无 UI），检测旧实例、请求权限、启动 Service 后立即结束            │
+   │ MsgHandleService  │ MsgHandleService.kt  │ 核心前台 Service，协调所有子模块：录音、位置上报、UDP 控制、通知栏               │
+   │ UdpControlServer │ UdpControlServer.kt │ UDP 控制服务器（端口 9998），接收远端指令并回调 Service                     │
+   │ AudioCapture     │ AudioCapture.kt     │ PCM 录音 + WebSocket 推送，自动检测 USB 麦克风，断线自动重连                │
+   │ RecorderState    │ RecorderState.kt    │ 全局状态单例（StateFlow），供 Service 写入、未来 UI 观察                     │
+   └──────────────────┴─────────────────────┴───────────────────────────────────────────────────────────────────────┘
+   ---
+
+   二、模块关系图
+    ┌─────────────────────────────────────────────────────────┐
+    │                    Android Device                        │
+    │                                                          │
+    │  ┌──────────────┐    startForegroundService()            │
+    │  │ MainActivity │───────────────────────┐                │
+    │  │ (无UI, 即结束)│                       ▼                │
+    │  └──────────────┘              ┌──────────────────┐      │
+    │                                │ MsgHandleService  │      │
+    │                                │   (前台 Service)  │      │
+    │                                │                  │      │
+    │                                │  ┌─────────────┐ │      │
+    │                                │  │ UdpControl  │◄─┼──── UDP 9998 ◄── control.py
+    │                                │  │ Server      │──┼──── 响应 ──►
+    │                                │  └──────┬──────┘  │     │
+    │                                │         │ 回调     │     │
+    │                                │         ▼         │     │
+    │                                │  ┌─────────────┐  │     │
+    │                                │  │ AudioCapture│──┼──── WebSocket ► play.py
+    │                                │  │ (PCM录音)    │  │    │
+    │                                │  └─────────────┘  │     │
+    │                                │                   │     │
+    │                                │  ┌─────────────┐  │     │
+    │                                │  │ 位置监听     │  │     │
+    │                                │  │(GPS/Network)│  │    │
+    │                                │  └──────┬──────┘  │    │
+    │                                │         ▼         │    │
+    │                                │  ┌─────────────┐  │    │
+    │                                │  │ 位置上报     │──┼──── WebSocket ► location.py
+    │                                │  │ (WS client) │  │    │
+    │                                │  └─────────────┘  │    │
+    │                                └──────────────────┘     │
+    └─────────────────────────────────────────────────────────┘
+   ---
+
+   三、启动流程
+    adb shell am start -n com.websocketpcm.recorder/.MainActivity \
+      -e ip 192.168.1.100 -e port 8766 [--ez save true]
+   MainActivity.onCreate()
+     - isOldInstanceAlive() — 向 127.0.0.1:9998 发 UDP msg_status，如有回应说明旧实例还在运行，直接 finish()
+     - killOldProcess() — 读 app.pid 文件，杀掉旧进程
+     - 从 Intent extras 或 SharedPreferences 读取 ip/port/save
+     - 检查权限（RECORD_AUDIO、LOCATION、POST_NOTIFICATIONS），缺少则请求
+     - startMsgHandleService() — 保存参数到 SharedPreferences，启动前台 Service，然后 finish()
+   MsgHandleService.onCreate()
+     - 创建通知渠道
+     - startUdpServer() — 启动 UdpControlServer（绑定 0.0.0.0:9998）
+     - 写入 app.pid 文件
+   MsgHandleService.onStartCommand()
+     - 保存参数到 SharedPreferences
+     - ensureForeground() — 调用 startForeground() 显示通知
+     - 不自动开始录音，等待 UDP 命令
+
+   ---
+
+   四、任务（Task）列表
+
+   App 内有 4 个独立并发任务，由 MsgHandleService 统一管理：
+   ┌───┬──────────────────────┬───────────────────────┬────────────────────────────────────────┐
+   │   │ 任务                  │ 运行方式               │ 生命周期                                │
+   ├───┼──────────────────────┼───────────────────────┼────────────────────────────────────────┤
+   │ 1 │ UDP 控制服务器        │ Dispatchers.IO 协程    │ Service.onCreate 启动 → onDestroy 停止   │
+   │ 2 │ PCM 录音 + WebSocket │ Dispatchers.IO 协程    │ 由 msg_start 触发 → msg_stop 停止         │
+   │   │ 推送                 │                        │                                        │
+   │ 3 │ GPS 位置监听          │ Dispatchers.IO 协程 +  │ 由 msg_location_report_enable 触发 →     │
+   │   │                      │ MainLooper            │ msg_location_report_disable 停止        │
+   │ 4 │ 位置 WebSocket 上报   │ Dispatchers.IO 协程    │ 与位置监听同时启停                        │
+   └───┴──────────────────────┴───────────────────────┴────────────────────────────────────────┘
+   任务间关系
+    UDP 控制服务器 (常驻)
+        │
+        ├── msg_start ──► PCM 录音任务 (独立运行)
+        ├── msg_stop  ──► 停止 PCM 录音
+        │
+        ├── msg_location_report_enable ──┬──► GPS 监听任务
+        │                                └──► 位置上报任务 (WS client)
+        ├── msg_location_report_disable ──► 停止上述两个任务
+        │
+        ├── msg_status ──► 返回当前录音状态
+        └── msg_exit   ──► 停止所有任务 + 杀进程
+   - 任务 1（UDP） 是控制入口，触发其他任务的启停
+   - 任务 2（录音） 和 任务 3+4（位置） 完全独立，互不影响，可以同时运行
+   - 任务 3 和 4 是配套关系：3 负责采集 GPS 坐标写入 AtomicReference，4 负责定时读取并通过 WebSocket 发送
+
+   ---
+
+   五、UDP 控制协议
+   ┌────────────────────────────────────────────────────────────────────┬──────────────────────────┬──────────────────────────┐
+   │ 命令格式                                                            │ 说明                      │ 响应                     │
+   ├────────────────────────────────────────────────────────────────────┼──────────────────────────┼──────────────────────────┤
+   │ msg_start                                                          │ 开始录音（使用保存的        │ ok:recording <ip>:<port> │
+   │                                                                    │ ip:port）                │                          │
+   │ msg_start:<ip>:<port>                                              │ 开始录音（指定 ip:port）    │ ok:recording <ip>:<port> │
+   │ msg_stop                                                           │ 停止录音                  │ ok:stopped               │
+   │ msg_status                                                         │ 查询状态                  │ ok:recording 或 ok:stop  │
+   │ msg_exit                                                           │ 退出 App                  │ ok:exiting               │
+   │ msg_location_report_enable:<interval_ms>:<server_ip>:<server_port> │ 开启位置上报               │ ok:location reporting    │
+   │                                                                    │                          │ enabled...               │
+   │ msg_location_report_disable                                        │ 关闭位置上报               │ ok:location reporting    │
+   │                                                                    │                          │ disabled                 │
+   └────────────────────────────────────────────────────────────────────┴──────────────────────────┴──────────────────────────┘
+   ---                                                                                                                               
+                                                                                                                                     
+   六、录音任务详细流程（AudioCapture）                                                                                              
+    start()                                                                                                                          
+      │                                                                                                                              
+      ▼                                                                                                                              
+    while (isActive)  ← 外层重连循环                                                                                                 
+      │                                                                                                                              
+      ├── 1. OkHttpClient 连接 ws://ip:port (pingInterval=5s)                                                                        
+      ├── 2. findUsbAudioDevice() 检测 USB 麦克风                                                                                    
+      ├── 3. AudioRecord 初始化 (16kHz, 16bit, mono)                                                                                 
+      ├── 4. 可选：打开本地文件保存                                                                                                  
+      │                                                                                                                              
+      └── 5. 内层录音循环 while (isActive)                                                                                           
+             │                                                                                                                       
+             ├── recorder.read(buffer, 4096)                                                                                         
+             ├── ws.send(ByteString)                                                                                                 
+             ├── saveStream?.write(data)                                                                                             
+             └── 每 30 帧(~3.8s)更新 RecorderState                                                                                   
+      │                                                                                                                              
+      ├── 连接断开 → 退到外层，指数退避重连                                                                                          
+      └── 退避序列: 1s, 2s, 3s, 5s, 10s, 30s, 60s                                                                                    
+   ---                                                                                                                               
+                                                                                                                                     
+   七、位置上报详细流程                                                                                                              
+    startLocationReporting()                                                                                                         
+      │                                                                                                                              
+      ├── 任务3: locationListenerJob                                                                                                 
+      │     ├── 获取 LocationManager                                                                                                 
+      │     ├── 遍历所有 provider (GPS/Network/Passive)                                                                              
+      │     ├── 对每个 enabled provider 注册 requestLocationUpdates                                                                  
+      │     ├── 回调写入 latestLocation (AtomicReference)                                                                            
+      │     └── 60秒后自动注销 listener                                                                                              
+      │                                                                                                                              
+      └── 任务4: locationReporterJob                                                                                                 
+            │                                                                                                                        
+            └── while (isActive && enabled)                                                                                          
+                  │                                                                                                                  
+                  │     ├── OkHttpClient 连接 ws://server_ip:server_port                                                             
+                  │     ├── while (enabled)                                                                                          
+                  │     │     ├── 读取 latestLocation                                                                                
+                  │     │     ├── 无数据时 fallback: getLastKnownLocation                                                            
+                  │     │     ├── 构造 JSON: {"lat":..., "lon":..., "accuracy":..., "time":"..."}                                    
+                  │     │     ├── ws.send(json)                                                                                      
+                  │     │     └── delay(locationReportInterval)                                                                      
+                  │     └── 断线 → finally 关闭 WS                                                                                   
+                  │                                                                                                                  
+                  └── 出错 → delay(5s) → 重试                                                                                        
+   ---                                                                                                                               
+                                                                                                                                     
+   八、数据流总结                                                                                                                    
+                            ┌──────────┐                                                                                             
+        control.py ──UDP──► │ UDP 9998 │                                                                                             
+                            └────┬─────┘                                                                                             
+                                 │ 指令分发                                                                                          
+                  ┌──────────────┼──────────────┐                                                                                    
+                              ▼                      ▼                       ▼                                                                                    
+                                      启停录音                启停位置上报             查询/退出                                                                             
+                  │              │                                                                                                   
+                             ▼         ┌────┴────┐                                                                                              
+             AudioCapture   │         │                                                                                              
+                  │         ▼             ▼                                                                                              
+                  │      GPS监听    WS上报                                                                                           
+                  │         │         │                                                                                              
+                             ▼         │         ▼                                                                                              
+            WebSocket       │    WebSocket                                                                                           
+            (PCM流)         │    (JSON坐标)                                                                                          
+                  │         │         │                                                                                              
+                             ▼         │         ▼                                                                                              
+               play.py      │     location.py                                                                                        
+                            │                                                                                                        
+                                              ▼                                                                                                        
+                      latestLocation                                                                                                 
+                      (AtomicReference)                                                                                              
+                                             
